@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { signUp, confirmSignUp } from 'aws-amplify/auth';
@@ -22,10 +22,21 @@ const ROLES = [
   },
 ];
 
+/** Readable message from an API (axios) or Amplify error. */
+function errorMessage(err: unknown, fallback: string): string {
+  const m = (err as { response?: { data?: { message?: string | string[] } } })
+    ?.response?.data?.message;
+  if (m) return Array.isArray(m) ? m.join(', ') : m;
+  return (err as Error)?.message || fallback;
+}
+
 export default function RegisterPage() {
   const router = useRouter();
-  const { loginWithEmail } = useAuthStore();
-  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const { loginWithEmail, logout } = useAuthStore();
+  // 1 role · 2 details · 3 email code · 4 finish profile (signed in, no profile yet)
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [accountEmail, setAccountEmail] = useState('');
+  const [emailTaken, setEmailTaken] = useState(false);
   const [role, setRole] = useState<'artist' | 'user'>('artist');
   const [form, setForm] = useState({
     firstName: '',
@@ -38,12 +49,51 @@ export default function RegisterPage() {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
+  // Someone already signed in but without a KalaCUBE profile (e.g. the profile
+  // step failed after email confirmation) lands here from /onboarding. Don't
+  // restart sign-up — that loops, because the email already exists in Cognito.
+  // Go straight to the finish-profile step instead.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      await useAuthStore.getState().fetchUser();
+      if (cancelled) return;
+      const { user, isAuthenticated } = useAuthStore.getState();
+      if (!isAuthenticated || !user) return;
+      if (user.isNewUser) {
+        setAccountEmail(user.email || '');
+        setStep(4);
+      } else {
+        router.replace('/dashboard');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [router]);
+
+  // Create the KalaCUBE profile for the signed-in Cognito user.
+  const completeProfile = async () => {
+    await api.post('/api/auth/onboarding', {
+      username: form.username,
+      firstName: form.firstName.trim() || undefined,
+      lastName: form.lastName.trim() || undefined,
+      role,
+    });
+    await useAuthStore.getState().fetchUser();
+    // New artists land in the short guided activation flow (art dimensions,
+    // headline, statement) that ends on their live shareable page. It's fully
+    // skippable — they can reach the dashboard anytime.
+    router.push('/onboarding');
+  };
+
   const field =
     'w-full rounded-lg border border-neutral-300 px-3 py-2.5 outline-none focus:border-[#202f9a] focus:ring-2 focus:ring-[#202f9a]/25';
 
   const handleEmailSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setEmailTaken(false);
     setLoading(true);
     try {
       await signUp({
@@ -59,7 +109,12 @@ export default function RegisterPage() {
       });
       setStep(3); // email confirmation code
     } catch (err: unknown) {
-      setError((err as Error)?.message || 'Registration failed');
+      if ((err as { name?: string })?.name === 'UsernameExistsException') {
+        setEmailTaken(true);
+        setError('An account with this email already exists.');
+      } else {
+        setError(errorMessage(err, 'Registration failed'));
+      }
     } finally {
       setLoading(false);
     }
@@ -70,26 +125,53 @@ export default function RegisterPage() {
     setError('');
     setLoading(true);
     try {
-      await confirmSignUp({ username: form.email, confirmationCode: code });
-      // Auto sign in, then create the Mongo profile in one step — no separate
-      // onboarding screen.
+      try {
+        await confirmSignUp({ username: form.email, confirmationCode: code });
+      } catch (err: unknown) {
+        // A retry after the code was already accepted — carry on signing in.
+        if (!/current status is confirmed/i.test((err as Error)?.message || '')) {
+          setError(errorMessage(err, 'Invalid confirmation code'));
+          return;
+        }
+      }
+      // Auto sign in, then create the Mongo profile in one step.
       await loginWithEmail(form.email, form.password);
-      await api.post('/api/auth/onboarding', {
-        username: form.username,
-        firstName: form.firstName || undefined,
-        lastName: form.lastName || undefined,
-        role,
-      });
-      await useAuthStore.getState().fetchUser();
-      // New artists land in the short guided activation flow (art dimensions,
-      // headline, statement) that ends on their live shareable page. It's fully
-      // skippable — they can reach the dashboard anytime.
-      router.push('/onboarding');
     } catch (err: unknown) {
-      setError((err as Error)?.message || 'Invalid confirmation code');
+      setError(errorMessage(err, 'Could not sign you in. Please sign in again.'));
+      setLoading(false);
+      return;
+    }
+    try {
+      await completeProfile();
+    } catch (err: unknown) {
+      // Account is verified and signed in; only the profile failed (e.g. the
+      // username is taken). Let them fix it here rather than start over.
+      setAccountEmail(form.email);
+      setStep(4);
+      setError(errorMessage(err, 'Could not create your profile. Please try again.'));
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleFinish = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setLoading(true);
+    try {
+      await completeProfile();
+    } catch (err: unknown) {
+      setError(errorMessage(err, 'Could not create your profile. Please try again.'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const switchEmail = async () => {
+    setError('');
+    await logout().catch(() => {});
+    setAccountEmail('');
+    setStep(1);
   };
 
   return (
@@ -105,7 +187,9 @@ export default function RegisterPage() {
               ? 'Join KalaCUBE'
               : step === 2
                 ? 'Create your account'
-                : 'Confirm your email'}
+                : step === 3
+                  ? 'Confirm your email'
+                  : 'Finish your artist profile'}
           </p>
         </div>
 
@@ -113,6 +197,14 @@ export default function RegisterPage() {
           {error && (
             <div className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-600">
               {error}
+              {emailTaken && (
+                <>
+                  {' '}
+                  <Link href="/auth/login" className="font-medium underline">
+                    Sign in instead
+                  </Link>
+                </>
+              )}
             </div>
           )}
 
@@ -191,6 +283,8 @@ export default function RegisterPage() {
                   })
                 }
                 required
+                minLength={3}
+                maxLength={30}
                 placeholder="Choose a username"
                 className={field}
               />
@@ -246,6 +340,65 @@ export default function RegisterPage() {
                 className="w-full rounded-lg bg-[#0b1f52] py-2.5 font-semibold text-white transition hover:bg-[#202f9a] disabled:opacity-50"
               >
                 {loading ? 'Setting up…' : 'Confirm & enter KalaCUBE'}
+              </button>
+            </form>
+          )}
+
+          {step === 4 && (
+            <form onSubmit={handleFinish} className="space-y-4">
+              <p className="text-sm text-neutral-600">
+                {accountEmail ? (
+                  <>
+                    You&apos;re signed in as{' '}
+                    <span className="font-medium">{accountEmail}</span>.{' '}
+                  </>
+                ) : null}
+                Choose a username to create your artist page.
+              </p>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <input
+                  type="text"
+                  value={form.firstName}
+                  onChange={(e) => setForm({ ...form, firstName: e.target.value })}
+                  placeholder="First name"
+                  className={field}
+                />
+                <input
+                  type="text"
+                  value={form.lastName}
+                  onChange={(e) => setForm({ ...form, lastName: e.target.value })}
+                  placeholder="Last name"
+                  className={field}
+                />
+              </div>
+              <input
+                type="text"
+                value={form.username}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    username: e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''),
+                  })
+                }
+                required
+                minLength={3}
+                maxLength={30}
+                placeholder="Choose a username"
+                className={field}
+              />
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full rounded-lg bg-[#0b1f52] py-2.5 font-semibold text-white transition hover:bg-[#202f9a] disabled:opacity-50"
+              >
+                {loading ? 'Creating your page…' : 'Create my artist page'}
+              </button>
+              <button
+                type="button"
+                onClick={switchEmail}
+                className="w-full text-sm text-neutral-500 hover:text-neutral-800"
+              >
+                Use a different email
               </button>
             </form>
           )}
