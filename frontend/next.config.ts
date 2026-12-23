@@ -17,6 +17,20 @@ const nextConfig: NextConfig = {
     ? { output: "standalone" as const }
     : {}),
 
+  // One host for search engines: www.kalacube.com answered 200 with the same
+  // pages as kalacube.com (canonicals already point at kalacube.com). 308 =
+  // permanent; Google treats it like a 301.
+  async redirects() {
+    return [
+      {
+        source: '/:path*',
+        has: [{ type: 'host', value: 'www.kalacube.com' }],
+        destination: 'https://kalacube.com/:path*',
+        permanent: true,
+      },
+    ];
+  },
+
   // jlps.kalacube.com → the JLPS Winter Craft Market page (served from /jlps).
   // beforeFiles so the subdomain root wins over the main homepage route.
   async rewrites() {
